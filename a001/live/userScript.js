@@ -464,7 +464,7 @@ copy of the Program in return for a fee.
 (() => {
     if (window !== top || location.origin !== 'https://www.youtube.com' ||
         !['/tv', '/tv/'].includes(location.pathname) || window.__ttvModes) return;
-    (function keepSelection() {
+    (() => { try { return (function keepSelection() {
     if (window !== top || location.origin !== 'https://www.youtube.com' ||
         !['/tv','/tv/'].includes(location.pathname)) return false;
     if (window.__ttvStartup) return window.__ttvStartup.refresh();
@@ -474,6 +474,41 @@ copy of the Program in return for a fee.
     const guard = { early:document.readyState === 'loading', calls:0, skipped:0, passed:0, refresh };
     const installed = new WeakSet();
 
+    function data(object,key) {
+        if (!object || !['object','function'].includes(typeof object)) return undefined;
+        for (let current = object; current; current = Object.getPrototypeOf(current)) {
+            const field = Object.getOwnPropertyDescriptor(current,key);
+            if (field) return field.value;
+        }
+    }
+    function schedulerEntry() {
+        const api = window._yttv;
+        if (!api || typeof api !== 'object') return null;
+        let found = null;
+        for (const key of Object.keys(api)) {
+            let entry;
+            try {
+                const mappings = data(data(api,key),'mappings');
+                const get = data(mappings,'get');
+                if (typeof get !== 'function') continue;
+                entry = get.call(mappings,'DefaultScheduler');
+                const type = data(entry,'type'), value = data(entry,'value');
+                if (type === 'factory') {
+                    if (typeof value !== 'function') continue;
+                } else if (type !== 'mapping' ||
+                    typeof data(value,'il') !== 'function' || typeof data(value,'isEligible') !== 'function') continue;
+            } catch { return null; }
+            if (found && found !== entry) return null;
+            found = entry;
+        }
+        return found;
+    }
+    function matches(current,entry,scheduler,factory) {
+        return !!current && ((current === entry && data(current,'type') === 'factory' &&
+            data(current,'value') === factory) ||
+            (data(current,'type') === 'mapping' && data(current,'value') === scheduler));
+    }
+
     // La misma función calcula el arranque normal, invitado y control parental.
     // Observamos qué rama elige, sin leer cuentas ni cambiar ningún valor.
     function observeBranch() {
@@ -481,50 +516,71 @@ copy of the Program in return for a fee.
         if (!flags) return null;
         const undo = [];
         let ordinary = false, excluded = false;
-        for (const branch of ['MultiAccount','Guest','ParentCode']) {
-            const key = 'whosWatching' + branch + 'CooldownInMinutes';
-            const field = Object.getOwnPropertyDescriptor(flags,key);
-            const previous = branch === 'MultiAccount' && window.__ttvProfileGuard && field?.get;
-            if (!field?.configurable || (!previous && (!field.writable || typeof field.value !== 'number'))) {
-                excluded = true;
-                break;
+        function restore() {
+            for (const undoChange of undo) {
+                try { undoChange(); } catch { excluded = true; }
             }
-            const get = () => {
-                if (branch === 'MultiAccount') ordinary = true;
-                else excluded = true;
-                return previous ? previous.call(flags) : field.value;
-            };
-            Object.defineProperty(flags,key,{
-                configurable:true, enumerable:field.enumerable, get,
-                set(value) {
-                    excluded = true;
-                    if (previous) field.set?.call(flags,value);
-                    else Object.defineProperty(flags,key,{...field,value});
+        }
+        try {
+            for (const branch of ['MultiAccount','Guest','ParentCode']) {
+                const key = 'whosWatching' + branch + 'CooldownInMinutes';
+                const field = Object.getOwnPropertyDescriptor(flags,key);
+                const previous = branch === 'MultiAccount' && window.__ttvProfileGuard && field?.get;
+                if (!field?.configurable || (!previous && (!field.writable || typeof field.value !== 'number'))) {
+                    restore();
+                    return null;
                 }
-            });
-            undo.push(() => {
-                if (Object.getOwnPropertyDescriptor(flags,key)?.get !== get) excluded = true;
-                else Object.defineProperty(flags,key,field);
-            });
+                const get = () => {
+                    if (branch === 'MultiAccount') ordinary = true;
+                    else excluded = true;
+                    return previous ? previous.call(flags) : field.value;
+                };
+                Object.defineProperty(flags,key,{
+                    configurable:true, enumerable:field.enumerable, get,
+                    set(value) {
+                        excluded = true;
+                        if (previous) field.set?.call(flags,value);
+                        else Object.defineProperty(flags,key,{...field,value});
+                    }
+                });
+                undo.push(() => {
+                    if (Object.getOwnPropertyDescriptor(flags,key)?.get !== get) excluded = true;
+                    else Object.defineProperty(flags,key,field);
+                });
+            }
+        } catch {
+            excluded = true;
+            restore();
+            return null;
         }
         return last => {
-            if (last) for (const restore of undo) restore();
-            return ordinary && !excluded && window.tectonicConfig?.featureSwitches === flags;
+            if (last) restore();
+            try { return ordinary && !excluded && window.tectonicConfig?.featureSwitches === flags; }
+            catch { return false; }
         };
     }
-    function bind(scheduler) {
+    function bind(scheduler, entry, factory) {
         if (!scheduler) return false;
-        const decide = scheduler.il;
+        const decide = data(scheduler,'il');
         if (installed.has(decide)) return true;
-        if (typeof decide !== 'function' || typeof scheduler.isEligible !== 'function') return false;
+        if (typeof decide !== 'function' || typeof data(scheduler,'isEligible') !== 'function') return false;
         const source = Function.prototype.toString.call(decide);
         if (![selector,none,'STARTUP_SCREEN_KIDS_BLOCK'].every(token=>source.includes(token))) return false;
         let pending;
         async function decideStartup(...args) {
             if (window.__ttvModes && window.__ttvModes.mode !== 'Custom') return decide.apply(this,args);
+            let current;
+            try { current = schedulerEntry(); } catch { current = null; }
+            let valid = false;
+            try { valid = matches(current,entry,scheduler,factory); } catch { /* Conservar la decisión original. */ }
+            if (!valid) return decide.apply(this,args);
             guard.calls++;
             // Las peticiones concurrentes usan la misma tanda de configuración.
-            if (!pending) pending = {finish:observeBranch(),count:0};
+            if (!pending) {
+                let finish = null;
+                try { finish = observeBranch(); } catch { /* No alterar la decisión original. */ }
+                pending = {finish,count:0};
+            }
             const batch = pending;
             batch.count++;
             let result, allowed = false;
@@ -548,39 +604,42 @@ copy of the Program in return for a fee.
         return scheduler.il === decideStartup;
     }
     function refresh() {
-        const entry = window._yttv?.E?.mappings?.get?.('DefaultScheduler');
-        if (entry?.type === 'mapping') return bind(entry.value);
-        if (entry?.type !== 'factory' || typeof entry.value !== 'function') return false;
-        if (installed.has(entry.value)) return true;
-        const create = entry.value;
-        function factory(...args) {
-            const scheduler = create.apply(this,args);
-            bind(scheduler);
-            return scheduler;
+        try {
+            const entry = schedulerEntry();
+            const type = data(entry,'type'), value = data(entry,'value');
+            if (type === 'mapping') return bind(value,entry);
+            if (type !== 'factory' || typeof value !== 'function') return false;
+            if (installed.has(value)) return true;
+            if (!Object.getOwnPropertyDescriptor(entry,'value')?.writable) return false;
+            const create = value;
+            function factory(...args) {
+                const scheduler = create.apply(this,args);
+                try { if (matches(schedulerEntry(),entry,scheduler,factory)) bind(scheduler,entry,factory); }
+                catch { /* La protección no debe impedir crear el servicio. */ }
+                return scheduler;
+            }
+            installed.add(factory);
+            entry.value = factory;
+            return entry.value === factory;
+        } catch { return false; }
+    }
+    // Los registros pueden aparecer después del script y sus nombres internos varían.
+    let nextPoll = 0;
+    function poll() {
+        const time = performance.now();
+        if (time >= nextPoll) {
+            nextPoll = time + 200;
+            if (refresh()) return;
         }
-        installed.add(factory);
-        entry.value = factory;
-        return entry.value === factory;
+        if (time - started < 15000) requestAnimationFrame(poll);
     }
-    // Al asignar er, YouTube ya registró la fábrica pero aún no la ha consumido.
-    function once(object,key,callback) {
-        if (key in object) return callback(object[key]);
-        if (!Object.isExtensible(object)) return;
-        const set = value => {
-            Object.defineProperty(object,key,{value,writable:true,configurable:true,enumerable:true});
-            callback(value);
-        };
-        Object.defineProperty(object,key,{set,configurable:true});
-        document.addEventListener('DOMContentLoaded',()=>{
-            if (Object.getOwnPropertyDescriptor(object,key)?.set === set) delete object[key];
-        },{once:true});
-    }
+    const started = performance.now();
     Object.defineProperty(window,'__ttvStartup',{value:guard,configurable:true});
-    if (guard.early) once(window,'_yttv', api => { if (api) once(api,'er',refresh); });
+    if (guard.early) requestAnimationFrame(poll);
     for (const event of ['pageshow','focus','resume','visibilitychange','DOMContentLoaded'])
         window.addEventListener(event,refresh,true);
     return refresh();
-})()
+})(); } catch { return false; } })();
     try {
         if (!localStorage.getItem('ytaf-configuration')) {
             localStorage.setItem('ytaf-configuration', JSON.stringify({
@@ -593,7 +652,8 @@ copy of the Program in return for a fee.
     } catch { return; }
     window.__ttvModes = {mode:'Custom', result:'iniciando'};
     function start() {
-        if (!document.body || !document.head || !window._yttv?.E?.mappings) return false;
+        // El enrutador y la barra ya esperan sus propias dependencias.
+        if (!document.body || !document.head || !window._yttv || typeof window._yttv !== 'object') return false;
         try {
             /* TTV_CUSTOM_BEGIN */
             !function(){"use strict";var e,t=[{architecture:"Linux arm64-v8a",os:"Android 10",rasterizer:"gles",manufacturer:"Sony",deviceType:"ATV",chipsetModel:"sdm845",modelYear:13140765,firmwareVersion:"52.1.C.0.268",brand:"KDDI",model:"SOV38"},{architecture:"Linux armeabi-v7a",os:"Android 14",rasterizer:"gles",manufacturer:"Google",deviceType:"ATV",chipsetModel:"sabrina",modelYear:2020,firmwareVersion:"UTTC.250917.004",brand:"google",model:"Chromecast"},{architecture:"Linux armeabi-v7a",os:"Android 12",rasterizer:"gles",manufacturer:"TCL",deviceType:"ATV",chipsetModel:"merak",modelYear:2023,firmwareVersion:"STT2.221228.001",brand:"TCL",model:"Smart TV Pro"},{architecture:"Linux armeabi-v7a",os:"Android 7.1.2",rasterizer:"gles",manufacturer:"Amazon",deviceType:"ATV",chipsetModel:"mt8695",modelYear:0,firmwareVersion:"NS6294",brand:"Amazon",model:"AFTMM"}];if(document.querySelector(".content-container")&&window.h5vcc&&window.h5vcc.tizentube&&window.h5vcc.tizentube.SetUserAgent){var i=localStorage.getItem("userAgent");i&&(window.h5vcc.tizentube.SetUserAgent(i),location.reload());var n=t[Math.floor(Math.random()*t.length)],a=`Mozilla/5.0 (${(e=n).architecture}; ${e.os}) Cobalt/25.lts.30.1034958-gold (unlike Gecko) v8/8.8.278.17-jit ${e.rasterizer} Starboard/15, ${e.manufacturer}_${e.deviceType}_${e.chipsetModel}_${e.modelYear}/${e.firmwareVersion} (${e.brand}, ${e.model}) com.google.android.youtube.tv/5.30.301`;localStorage.setItem("userAgent",a),window.h5vcc.tizentube.SetUserAgent(a),location.reload()}function o(e,t){(null==t||t>e.length)&&(t=e.length);for(var i=0,n=Array(t);i<t;i++)n[i]=e[i];return n}function r(e){if(Array.isArray(e))return e}function s(e,t,i){if("function"==typeof e?e===t:e.has(t))return arguments.length<3?t:i;throw new TypeError("Private element is not present on this object")}function l(e,t,i,n,a,o,r){try{var s=e[o](r),l=s.value}catch(e){return void i(e)}s.done?t(l):Promise.resolve(l).then(n,a)}function u(e){return function(){var t=this,i=arguments;return new Promise(function(n,a){var o=e.apply(t,i);function r(e){l(o,n,a,r,s,"next",e)}function s(e){l(o,n,a,r,s,"throw",e)}r(void 0)})}}function d(e,t){if(t.has(e))throw new TypeError("Cannot initialize the same private elements twice on an object")}function c(e,t){return e.get(s(e,t))}function h(e,t,i){d(e,t),t.set(e,i)}function p(e,t,i){return e.set(s(e,t),i),i}function m(e,t){d(e,t),t.add(e)}function g(e,t){var i="undefined"!=typeof Symbol&&e[Symbol.iterator]||e["@@iterator"];if(!i){if(Array.isArray(e)||(i=x(e))||t&&e&&"number"==typeof e.length){i&&(e=i);var n=0,a=function(){};return{s:a,n:function(){return n>=e.length?{done:!0}:{done:!1,value:e[n++]}},e:function(e){throw e},f:a}}throw new TypeError("Invalid attempt to iterate non-iterable instance.\nIn order to be iterable, non-array objects must have a [Symbol.iterator]() method.")}var o,r=!0,s=!1;return{s:function(){i=i.call(e)},n:function(){var e=i.next();return r=e.done,e},e:function(e){s=!0,o=e},f:function(){try{r||null==i.return||i.return()}finally{if(s)throw o}}}}function b(e,t,i){return(t=function(e){var t=function(e,t){if("object"!=typeof e||!e)return e;var i=e[Symbol.toPrimitive];if(void 0!==i){var n=i.call(e,t||"default");if("object"!=typeof n)return n;throw new TypeError("@@toPrimitive must return a primitive value.")}return("string"===t?String:Number)(e)}(e,"string");return"symbol"==typeof t?t:t+""}(t))in e?Object.defineProperty(e,t,{value:i,enumerable:!0,configurable:!0,writable:!0}):e[t]=i,e}function v(){throw new TypeError("Invalid attempt to destructure non-iterable instance.\nIn order to be iterable, non-array objects must have a [Symbol.iterator]() method.")}function f(e,t){var i=Object.keys(e);if(Object.getOwnPropertySymbols){var n=Object.getOwnPropertySymbols(e);t&&(n=n.filter(function(t){return Object.getOwnPropertyDescriptor(e,t).enumerable})),i.push.apply(i,n)}return i}function y(e){for(var t=1;t<arguments.length;t++){var i=null!=arguments[t]?arguments[t]:{};t%2?f(Object(i),!0).forEach(function(t){b(e,t,i[t])}):Object.getOwnPropertyDescriptors?Object.defineProperties(e,Object.getOwnPropertyDescriptors(i)):f(Object(i)).forEach(function(t){Object.defineProperty(e,t,Object.getOwnPropertyDescriptor(i,t))})}return e}function S(){
